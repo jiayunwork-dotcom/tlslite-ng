@@ -487,6 +487,7 @@ class TLSConnection(TLSRecordLayer):
             settings = HandshakeSettings()
         settings = settings.validate()
         self.sock.padding_cb = settings.padding_cb
+        self.record_key_update_limit = settings.record_key_update_limit
 
         if clientCertChain:
             if not isinstance(clientCertChain, X509CertChain):
@@ -1660,11 +1661,16 @@ class TLSConnection(TLSRecordLayer):
                                                bytearray(b'exp master'),
                                                self._handshake_hash, prfName)
 
-        self._recordLayer.calcTLS1_3PendingState(
+        # prepare the application traffic keys in the pending states; the
+        # write state is switched over only after the client Finished has
+        # been sent (Finished is the last message protected with handshake
+        # traffic keys). The counter of the new generation starts at zero.
+        self._install_tls13_app_write_state(
             serverHello.cipher_suite,
             cl_app_traffic,
             sr_app_traffic,
-            settings.cipherImplementations)
+            settings.cipherImplementations,
+            switch=False)
         # be ready to process alert messages from the server, which
         # MUST be encrypted with ap traffic secret when they are sent after
         # Finished
@@ -1693,7 +1699,9 @@ class TLSConnection(TLSRecordLayer):
         # CCS messages are not allowed in post handshake authentication
         self._middlebox_compat_mode = False
 
-        # fully switch to application data
+        # fully switch to application data keys; the counter of the new
+        # generation starts at zero and every following protected record
+        # (session tickets, alerts, app data) is accounted for
         self._changeWriteState()
 
         self._first_handshake_hashes = self._handshake_hash.copy()
@@ -2333,6 +2341,7 @@ class TLSConnection(TLSRecordLayer):
         if not settings:
             settings = HandshakeSettings()
         settings = settings.validate()
+        self.record_key_update_limit = settings.record_key_update_limit
 
         if (not verifierDB) and (not cert_chain) and not anon and \
                 not settings.pskConfigs and not settings.virtual_hosts:
@@ -3222,17 +3231,15 @@ class TLSConnection(TLSRecordLayer):
                                        self._handshake_hash, prf_name)
         sr_app_traffic = derive_secret(secret, bytearray(b's ap traffic'),
                                        self._handshake_hash, prf_name)
-        self._recordLayer.calcTLS1_3PendingState(serverHello.cipher_suite,
-                                                 cl_app_traffic,
-                                                 sr_app_traffic,
-                                                 settings
-                                                 .cipherImplementations)
-
         # all the messages sent by the server after the Finished message
         # MUST be encrypted with ap traffic secret, even if they regard
         # problems in processing client Certificate, CertificateVerify or
         # Finished messages
-        self._changeWriteState()
+        self._install_tls13_app_write_state(serverHello.cipher_suite,
+                                            cl_app_traffic,
+                                            sr_app_traffic,
+                                            settings
+                                            .cipherImplementations)
 
         client_cert_chain = None
         #Get [Certificate,] (if was requested)

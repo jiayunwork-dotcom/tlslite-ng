@@ -211,6 +211,15 @@ class TLSRecordLayer(object):
         # before the handshake is done, only then we disable it (for PHA)
         self._middlebox_compat_mode = True
 
+        # set when a record was encrypted but the write to the socket failed;
+        # the connection must refuse further writes as the key stream of the
+        # current generation can no longer be safely used
+        self._write_generation_tainted = False
+
+        # True between _handshakeStart() and _handshakeDone(); used to decide
+        # whether a failed write may peek for a peer alert
+        self._handshake_in_progress = False
+
     @property
     def _send_record_limit(self):
         """Maximum size of payload that can be sent."""
@@ -230,6 +239,28 @@ class TLSRecordLayer(object):
     def _recv_record_limit(self, value):
         """Maximum size of payload that can be received."""
         self._recordLayer.recv_record_limit = value
+
+    @property
+    def record_key_update_limit(self):
+        """Maximum number of records a TLS 1.3 write key generation may protect.
+
+        See :py:attr:`~tlslite.handshakesettings.HandshakeSettings
+        .record_key_update_limit`. The value is stored in the record layer,
+        the same place where records are encrypted and counted.
+        """
+        return self._recordLayer.record_key_update_limit
+
+    @record_key_update_limit.setter
+    def record_key_update_limit(self, value):
+        self._recordLayer.record_key_update_limit = value
+
+    def _install_tls13_app_write_state(self, cipher_suite, cl_app_secret,
+                                       sr_app_secret, implementations=None,
+                                       switch=True):
+        """Install TLS 1.3 application traffic write keys and reset counter."""
+        self._recordLayer.set_tls13_application_write_state(
+            cipher_suite, cl_app_secret, sr_app_secret, implementations,
+            switch)
 
     @property
     def recordSize(self):
@@ -465,6 +496,12 @@ class TLSRecordLayer(object):
         try:
             if self.closed:
                 raise TLSClosedConnectionError("attempt to write to closed connection")
+            if self._write_generation_tainted:
+                # a previous write failed after the record was encrypted;
+                # resuming would reuse the same key and sequence number
+                raise TLSClosedConnectionError(
+                    "attempt to write to connection after a failed "
+                    "record write")
 
             applicationData = ApplicationData().create(bytearray(s))
             for result in self._sendMsg(applicationData, \
@@ -961,7 +998,8 @@ class TLSRecordLayer(object):
         self.sock.flush()
         self.sock.buffer_writes = False
 
-    def _sendMsg(self, msg, randomizeFirstBlock=True, update_hashes=True):
+    def _sendMsg(self, msg, randomizeFirstBlock=True, update_hashes=True,
+                 key_update=False):
         """Fragment and send message through socket"""
         #Whenever we're connected and asked to send an app data message,
         #we first send the first byte of the message.  This prevents
@@ -983,17 +1021,129 @@ class TLSRecordLayer(object):
             self._handshake_hash.update(buf)
 
         #Fragment big messages
+        #
+        # A KeyUpdate may only be inserted at the start of a handshake
+        # message, never between its fragments: RFC 8446, Section 5.1 says a
+        # KeyUpdate must not be interleaved with a fragmented handshake
+        # message, and the peer would abort the connection otherwise.
+        # Application data has no such restriction, so its fragments may
+        # cross key generations freely. A handshake message that would not
+        # fit in the remaining quota is allowed to overshoot it (it is still
+        # counted); the next message rotates before it starts.
+        is_handshake = contentType == ContentType.handshake
+        first_fragment = True
         while len(buf) > self.recordSize:
             newB = buf[:self.recordSize]
             buf = buf[self.recordSize:]
 
             msgFragment = Message(contentType, newB)
-            for result in self._sendMsgThroughSocket(msgFragment):
+            for result in self._send_fragment_with_key_rotation(
+                    msgFragment, key_update,
+                    allow_rotation=first_fragment or not is_handshake,
+                    enforce_quota=first_fragment or not is_handshake):
                 yield result
+            first_fragment = False
 
         msgFragment = Message(contentType, buf)
-        for result in self._sendMsgThroughSocket(msgFragment):
+        for result in self._send_fragment_with_key_rotation(
+                msgFragment, key_update,
+                allow_rotation=first_fragment or not is_handshake,
+                enforce_quota=first_fragment or not is_handshake):
             yield result
+
+    def _send_fragment_with_key_rotation(self, msg, key_update=False,
+                                         allow_rotation=True,
+                                         enforce_quota=True):
+        """
+        Send a single record, emitting a KeyUpdate first if its generation
+        of write keys is about to run out of the configured quota.
+
+        Planning happens here, at the per-record boundary: the quota is
+        checked before the record is encrypted, and a KeyUpdate (which is
+        itself a protected record) is sent with the old keys when the
+        current record would be the last one that the old generation can
+        still protect. This keeps the decision next to the fragmentation
+        loop, so a message split into several records can straddle key
+        generations, while the record layer remains the single place that
+        owns and counts the quota.
+
+        ``key_update`` marks a KeyUpdate record sent explicitly by the
+        caller: it is itself the rotation, so no automatic rotation is
+        scheduled in front of it (a manual KeyUpdate must be counted once,
+        as a normal protected record, and must never be preceded by a second
+        rotation).
+
+        ``allow_rotation`` is False for fragments that belong to the middle
+        of a handshake message: a KeyUpdate may not be interleaved with a
+        fragmented handshake message (RFC 8446, Section 5.1). The fragment
+        is still counted against the quota, so a generation can be exhausted
+        in the middle of a handshake message; the next message then rotates
+        before it starts. ``enforce_quota`` is False for exactly those
+        fragments, letting such a message overshoot the nominal limit rather
+        than abort the connection; the overshoot is corrected by the next
+        rotation.
+
+        A KeyUpdate is the recovery mechanism itself and is the one record
+        that may exceed a spent generation (by at most one record) before
+        the counter is reset.
+        """
+        if allow_rotation and not key_update and \
+                self._needs_key_update_before_sending():
+            for result in self._send_automatic_key_update():
+                yield result
+        # a KeyUpdate is the recovery mechanism itself, so it is the one
+        # record that may exceed a spent generation (by at most one record)
+        for result in self._sendMsgThroughSocket(
+                msg, enforce_quota and not key_update):
+            yield result
+
+    def _needs_key_update_before_sending(self):
+        """
+        Return True if a KeyUpdate has to be sent before the next record.
+
+        A KeyUpdate is itself protected with the current generation, so it
+        is scheduled when the remaining quota for the next record would be
+        gone: rotate when the remaining quota is 1 (the KeyUpdate is the
+        last record of the old generation and the actual data goes out with
+        the new one). If the generation is already at or past the limit
+        (e.g. a fragmented handshake message had to overshoot it), a
+        KeyUpdate is still scheduled: it is the recovery mechanism, it is
+        allowed to exceed the nominal limit by that single control record,
+        and after it the counter is reset.
+        """
+        if self.version != (3, 4):
+            return False
+        if not self._recordLayer._is_tls13_plus():
+            return False
+        if self._recordLayer.record_key_update_limit is None:
+            return False
+        if not self._recordLayer._write_state_is_app_keys:
+            # the handshake traffic keys are not rotated with KeyUpdate
+            return False
+        if self._recordLayer._writeState.encContext is None:
+            return False
+        if self._recordLayer._writeState.quota_exhausted:
+            # a socket error poisoned the generation; a KeyUpdate cannot be
+            # written on a broken connection
+            return False
+        return self._recordLayer.record_key_update_limit - \
+            self._recordLayer._writeState.records_sent <= 1
+
+    def _send_automatic_key_update(self):
+        """Send a KeyUpdate (without requesting one) and rotate write keys."""
+        msg = KeyUpdate().create(KeyUpdateMessageType.update_not_requested)
+        # key_update=True prevents recursion into the automatic rotation
+        # planning; the record is counted by the record layer like any other
+        # protected record. enforce_quota=False lets the KeyUpdate itself be
+        # the one control record that exceeds a spent generation, after
+        # which the counter is reset.
+        for result in self._sendMsg(msg, key_update=True):
+            yield result
+        self.session.cl_app_secret, self.session.sr_app_secret = \
+            self._recordLayer.calcTLS1_3KeyUpdate_reciever(
+                self.session.cipherSuite,
+                self.session.cl_app_secret,
+                self.session.sr_app_secret)
 
     def _queue_message(self, msg):
         """Just queue message for sending, for record layer coalescing."""
@@ -1016,11 +1166,11 @@ class TLSRecordLayer(object):
         self._buffer_content_type = None
         self._buffer = bytearray()
 
-    def _sendMsgThroughSocket(self, msg):
+    def _sendMsgThroughSocket(self, msg, enforce_quota=True):
         """Send message, handle errors"""
 
         try:
-            for result in self._recordLayer.sendRecord(msg):
+            for result in self._recordLayer.sendRecord(msg, enforce_quota):
                 if result in (0, 1):
                     yield result
         except socket.error:
@@ -1034,7 +1184,22 @@ class TLSRecordLayer(object):
             # However, if we get here DURING handshaking, we take
             # it upon ourselves to see if the next message is an
             # Alert.
-            if msg.contentType == ContentType.handshake:
+            #
+            # Independently of that, the record was already encrypted (and
+            # its sequence number consumed) before the socket failed, so the
+            # connection must refuse further writes instead of retrying with
+            # the same key material.
+            self._write_generation_tainted = True
+
+            # Only peek for a remote alert while the handshake is still in
+            # progress or for pre-TLS 1.3 connections: a post-handshake
+            # KeyUpdate that fails to reach the socket (e.g. on a permanently
+            # broken connection) must not block trying to read an alert that
+            # can never arrive.
+            post_handshake_tls13 = self.version > (3, 3) and \
+                not self._handshake_in_progress
+            if msg.contentType == ContentType.handshake and \
+                    not post_handshake_tls13:
 
                 # See if there's an alert record
                 # Could raise socket.error or TLSAbruptCloseError
@@ -1057,6 +1222,15 @@ class TLSRecordLayer(object):
                 # the remote side is doing, just go ahead and
                 # raise the socket.error
                 raise
+        except TLSInternalError:
+            # The record layer refuses to encrypt a record because the
+            # generation of keys has no quota left (no KeyUpdate was sent in
+            # time). Sending anything more could only reuse a key stream
+            # that is already exhausted, so the connection must not send
+            # again: shut it down and let the caller see the error.
+            self._write_generation_tainted = True
+            self._shutdown(False)
+            raise
 
     def _getMsg(self, expectedType, secondaryType=None, constructorType=None):
         try:
@@ -1427,6 +1601,7 @@ class TLSRecordLayer(object):
     def _handshakeStart(self, client):
         if not self.closed:
             raise ValueError("Renegotiation disallowed for security reasons")
+        self._handshake_in_progress = True
         self._client = client
         self._handshake_hash = HandshakeHashes()
         self._certificate_verify_handshake_hash = None
@@ -1436,6 +1611,7 @@ class TLSRecordLayer(object):
         self._refCount = 1
 
     def _handshakeDone(self, resumed):
+        self._handshake_in_progress = False
         self.resumed = resumed
         self.closed = False
 
@@ -1494,6 +1670,13 @@ class TLSRecordLayer(object):
     def _handle_keyupdate_request(self, request):
         """Process the KeyUpdate request.
 
+        A KeyUpdate from the peer always rotates our *read* keys. If the peer
+        requested an update in response, we additionally send our own
+        KeyUpdate, which rotates the *write* keys and therefore also counts
+        against the automatic rotation quota exactly like any other
+        protected record. A plain ``update_not_requested`` has no effect on
+        our write generation or its remaining quota.
+
         :type request: KeyUpdate
         :param request: Recieved KeyUpdate message.
         """
@@ -1517,6 +1700,19 @@ class TLSRecordLayer(object):
     def send_keyupdate_request(self, message_type):
         """Send a KeyUpdate message.
 
+        The KeyUpdate record is protected with the current write keys, so it
+        is counted against the current generation of keys by the record
+        layer, exactly like any other protected record. Once the record is
+        on the wire the write keys are rotated and the new generation starts
+        counting from zero (and sequence number zero).
+
+        Because the automatic planner always reserves the last slot of a
+        generation for a KeyUpdate, calling this method manually while a
+        quota is configured never needs to exceed the limit: the KeyUpdate
+        simply consumes the remaining slot (unless the generation is already
+        spent, in which case the record layer rejects it with
+        :py:class:`~tlslite.errors.TLSInternalError`).
+
         :type payload: int
         :param payload: Type of KeyUpdate message.
 
@@ -1530,13 +1726,17 @@ class TLSRecordLayer(object):
                                                " feature")
 
         keyupdate_request = KeyUpdate().create(message_type)
-        for result in self._sendMsg(keyupdate_request):
+        for result in self._sendMsg(keyupdate_request, key_update=True):
             yield result
         self.session.cl_app_secret, self.session.sr_app_secret = \
             self._recordLayer.calcTLS1_3KeyUpdate_reciever(
                     self.session.cipherSuite,
                     self.session.cl_app_secret,
                     self.session.sr_app_secret)
+        # the new generation of keys is safe to use, so a connection that
+        # was poisoned because the previous generation ran out of quota can
+        # send again
+        self._write_generation_tainted = False
 
     def _create_cert_msg(self, peer, request_msg, valid_compression_algos,
                          cert_chain, cert_type, cert_context=b'',

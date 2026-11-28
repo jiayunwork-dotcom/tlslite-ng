@@ -396,6 +396,14 @@ class HandshakeSettings(object):
         smaller than 64. Set to None to disable support for the extension.
         See also: RFC 8449.
 
+    :vartype ~.record_key_update_limit: int
+    :ivar ~.record_key_update_limit: maximum number of records (including
+        KeyUpdate, session ticket and alert records) that a single generation
+        of TLS 1.3 application traffic keys is allowed to protect before the
+        sending side automatically performs a KeyUpdate. Must be an integer
+        not smaller than 2. Set to None (the default) to disable automatic
+        key rotation. Has no effect on TLS 1.2 and earlier.
+
     :vartype keyExchangeNames: list
     :ivar keyExchangeNames: Enabled key exchange types for the connection,
         influences selected cipher suites.
@@ -467,6 +475,10 @@ class HandshakeSettings(object):
         # resumed connections (as tickets are single-use in TLS 1.3
         self.ticket_count = 2
         self.record_size_limit = 2**14 + 1  # TLS 1.3 includes content type
+        # maximum number of records a single generation of TLS 1.3
+        # application traffic keys may protect before they are rotated with
+        # a KeyUpdate; None disables automatic rotation
+        self.record_key_update_limit = None
         self.ec_point_formats = list(EC_POINT_FORMATS)
 
         # Certificate compression
@@ -682,6 +694,15 @@ class HandshakeSettings(object):
                 not 64 <= other.record_size_limit <= 2**14 + 1:
             raise ValueError("record_size_limit cannot exceed 2**14+1 bytes")
 
+        if other.record_key_update_limit is not None:
+            limit = other.record_key_update_limit
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                raise ValueError("record_key_update_limit must be an "
+                                 "integer or None")
+            if limit < 2:
+                raise ValueError("record_key_update_limit must be at least "
+                                 "2")
+
         bad_ec_ext = [ECPointFormat.toStr(rep) for rep in
                       other.ec_point_formats if
                       rep not in EC_POINT_FORMATS]
@@ -801,6 +822,7 @@ class HandshakeSettings(object):
         other.max_early_data = self.max_early_data
         other.ticket_count = self.ticket_count
         other.record_size_limit = self.record_size_limit
+        other.record_key_update_limit = self.record_key_update_limit
         other.certificate_compression_send = self.certificate_compression_send
         other.certificate_compression_receive = \
             self.certificate_compression_receive

@@ -89,5 +89,24 @@ class MockSocket(socket.socket):
         self.sent.append(data[:self.maxWrite])
         return self.maxWrite
 
+    def sendall(self, data):
+        """Write all data, honouring maxWrite and blockEveryOther.
+
+        The ``sendall`` contract is to either write everything or raise, so
+        a simulated "would block" is retried here (a real blocking socket
+        would do the same). ``maxWrite`` limits each individual ``send``.
+        """
+        data = bytearray(data)
+        while len(data):
+            try:
+                ret = self.send(data)
+            except socket.error as why:
+                if why.args[0] in (errno.EWOULDBLOCK, errno.EAGAIN):
+                    continue
+                raise
+            if ret == 0:
+                raise socket.error(errno.EPIPE)
+            data = data[ret:]
+
     def close(self):
         self.closed = True

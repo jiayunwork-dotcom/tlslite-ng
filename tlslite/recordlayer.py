@@ -29,7 +29,7 @@ from .utils.cryptomath import getRandomBytes, MD5, HKDF_expand_label
 from .utils.constanttime import ct_compare_digest, ct_check_cbc_mac_and_pad
 from .errors import TLSRecordOverflow, TLSIllegalParameterException,\
         TLSAbruptCloseError, TLSDecryptionFailed, TLSBadRecordMAC, \
-        TLSUnexpectedMessage
+        TLSUnexpectedMessage, TLSInternalError
 from .mathtls import createMAC_SSL, createHMAC, calc_key
 
 class RecordSocket(object):
@@ -247,6 +247,12 @@ class ConnectionState(object):
         self.fixedNonce = None
         self.seqnum = 0
         self.encryptThenMAC = False
+        # number of protected records sent with this generation of keys,
+        # used only for writing state in TLS 1.3
+        self.records_sent = 0
+        # set when a record was encrypted but could not be written to the
+        # socket - the key stream must not be reused afterwards
+        self.quota_exhausted = False
 
     def getSeqNumBytes(self):
         """Return encoded sequence number and increment it."""
@@ -263,6 +269,8 @@ class ConnectionState(object):
         ret.fixedNonce = self.fixedNonce
         ret.seqnum = self.seqnum
         ret.encryptThenMAC = self.encryptThenMAC
+        ret.records_sent = self.records_sent
+        ret.quota_exhausted = self.quota_exhausted
         return ret
 
 
@@ -290,6 +298,12 @@ class RecordLayer(object):
         accept, TLSRecordOverflow will be raised when records with larger
         plaintext size are received (in TLS 1.3 padding is included in this
         size but encrypted content type is not)
+    :ivar int record_key_update_limit: number of records that a single
+        generation of TLS 1.3 application traffic keys is allowed to protect
+        before the sending side needs to rotate keys. None (the default)
+        disables the limit. The counter is kept on the current write state,
+        so the limit is enforced at the exact place where records are
+        encrypted.
     """
 
     def __init__(self, sock):
@@ -314,6 +328,15 @@ class RecordLayer(object):
         self.max_early_data = 0
         self._early_data_processed = 0
         self.send_record_limit = 2**14
+
+        self.record_key_update_limit = None
+
+        # True once the current write state holds TLS 1.3 *application*
+        # traffic keys; only then is record_key_update_limit applicable (the
+        # handshake traffic keys and handshake records are not subject to
+        # key rotation)
+        self._write_state_is_app_keys = False
+        self._pendingWriteState_is_app_keys = False
 
     @property
     def recv_record_limit(self):
@@ -397,6 +420,36 @@ class RecordLayer(object):
         else:
             self._recordSocket.version = self._version
 
+    def set_tls13_application_write_state(self, cipherSuite, cl_app_secret,
+                                          sr_app_secret,
+                                          implementations=None,
+                                          switch=True):
+        """
+        Prepare/install the TLS 1.3 application traffic keys.
+
+        This is the single entry point used after the TLS 1.3 handshake to
+        switch from handshake traffic keys to application traffic keys. It
+        derives both pending states and zeroes the record counter of the
+        pending write state, so that the generation installed here owns the
+        quota from the very first protected record it sends.
+
+        When ``switch`` is true the write state is switched over immediately;
+        the caller that still needs to send the last handshake-key protected
+        message (the client's Finished) passes ``switch=False`` and calls
+        :py:meth:`changeWriteState` at the protocol boundary instead.
+
+        The read state is always left in the pending slot, to be switched
+        over at the exact boundary the handshake code selects.
+        """
+        self.calcTLS1_3PendingState(cipherSuite, cl_app_secret,
+                                    sr_app_secret, implementations)
+        self._pendingWriteState.records_sent = 0
+        self._pendingWriteState.quota_exhausted = False
+        self._pendingWriteState_is_app_keys = True
+        if switch:
+            self.changeWriteState()
+            self._write_state_is_app_keys = True
+
     @property
     def version(self):
         """Return the TLS version used by record layer"""
@@ -438,6 +491,34 @@ class RecordLayer(object):
         self._readState = ConnectionState()
         self._pendingWriteState = ConnectionState()
         self._pendingReadState = ConnectionState()
+        self._write_state_is_app_keys = False
+        self._pendingWriteState_is_app_keys = False
+
+    def _records_left_in_generation(self):
+        """
+        Return how many more records the current write keys can protect.
+
+        Returns None when no limit is configured or when TLS 1.3 is not in
+        use (in which case automatic key rotation is not applicable). A
+        write state that hit a socket error is reported as exhausted.
+        """
+        if self._writeState.quota_exhausted:
+            return 0
+        if not self._is_tls13_plus() or self.record_key_update_limit is None \
+                or not self._write_state_is_app_keys:
+            return None
+        return self.record_key_update_limit - self._writeState.records_sent
+
+    def _write_quota_exhausted(self):
+        """Return True if the current write keys reached their record limit."""
+        if self._writeState.quota_exhausted:
+            return True
+        left = self._records_left_in_generation()
+        return left is not None and left <= 0
+
+    def _count_sent_record(self):
+        """Account for a single protected record sent with current keys."""
+        self._writeState.records_sent += 1
 
     def isCBCMode(self):
         """Returns true if cipher uses CBC mode"""
@@ -589,12 +670,27 @@ class RecordLayer(object):
 
         return data, padding
 
-    def sendRecord(self, msg):
+    def sendRecord(self, msg, enforce_quota=True):
         """
         Encrypt, MAC and send arbitrary message as-is through socket.
 
         Note that if the message was not fragmented to below 2**14 bytes
         it will be rejected by the other connection side.
+
+        When :py:attr:`record_key_update_limit` is set and TLS 1.3 is in use,
+        a protected record is counted against the current generation of
+        write keys at the moment it is encrypted (i.e. before it is handed to
+        the socket). Sending a record after the quota was used up raises
+        :py:class:`~tlslite.errors.TLSInternalError` - the caller (the
+        connection layer) is responsible for inserting a KeyUpdate before
+        that point.
+
+        ``enforce_quota`` may be set to False for a record that belongs to
+        the middle of a handshake message: a KeyUpdate cannot be inserted
+        there (RFC 8446, Section 5.1), so the record is counted but allowed
+        to push the generation past its nominal limit, rather than aborting
+        the connection. The next handshake or application message will then
+        rotate before it starts.
 
         :param msg: TLS message to send
         :type msg: ApplicationData, HandshakeMessage, etc.
@@ -604,6 +700,7 @@ class RecordLayer(object):
 
         # TLS 1.3 hides the content type of messages
         # but CCS is always not encrypted
+        protected = False
         if self._is_tls13_plus() and self._writeState.encContext and \
                 contentType != ContentType.change_cipher_spec:
             data += bytearray([contentType])
@@ -615,6 +712,12 @@ class RecordLayer(object):
                                                   max_padding))
             # in TLS 1.3 contentType is ignored by _encryptThenSeal
             contentType = ContentType.application_data
+            protected = True
+
+        if protected and enforce_quota and self._write_quota_exhausted():
+            raise TLSInternalError(
+                "record key update quota exhausted, "
+                "a KeyUpdate is required before sending another record")
 
         padding = 0
         if self.version in ((0, 2), (2, 0)):
@@ -631,10 +734,25 @@ class RecordLayer(object):
         else:
             data = self._macThenEncrypt(data, contentType)
 
+        # the record is encrypted with the current generation of keys now,
+        # so the sequence number and the quota are consumed even if the
+        # write to the socket is interrupted or fails: retrying with the same
+        # key and sequence number is not allowed
+        if protected:
+            self._count_sent_record()
+
         encryptedMessage = Message(contentType, data)
 
-        for result in self._recordSocket.send(encryptedMessage, padding):
-            yield result
+        try:
+            for result in self._recordSocket.send(encryptedMessage, padding):
+                yield result
+        except socket.error:
+            # The record has already been encrypted (and its sequence number
+            # consumed). We must not fall back to the same key stream, so
+            # make the write generation unusable for any further record.
+            if protected:
+                self._writeState.quota_exhausted = True
+            raise
 
     #
     # receiving messages
@@ -1000,7 +1118,9 @@ class RecordLayer(object):
             # context
             self._pendingWriteState.seqnum = self._writeState.seqnum
         self._writeState = self._pendingWriteState
+        self._write_state_is_app_keys = self._pendingWriteState_is_app_keys
         self._pendingWriteState = ConnectionState()
+        self._pendingWriteState_is_app_keys = False
 
     def changeReadState(self):
         """
@@ -1348,8 +1468,28 @@ class RecordLayer(object):
                                                  prf_name)
         return new_app_secret, new_state
 
+    def _install_tls13_write_key_update(self, new_state):
+        """
+        Install a freshly derived TLS 1.3 write state and reset its counter.
+
+        A new generation of application traffic keys always starts with
+        sequence number zero and a fresh record counter, both of which
+        :py:class:`ConnectionState` provides by construction.
+        """
+        self._writeState = new_state
+        self._writeState.records_sent = 0
+        self._writeState.quota_exhausted = False
+        self._write_state_is_app_keys = True
+
     def calcTLS1_3KeyUpdate_sender(self, cipherSuite, cl_app_secret,
                                    sr_app_secret):
+        """
+        Derive and install the new *read* keys after the peer's KeyUpdate.
+
+        Returns the updated pair of traffic secrets. Does not touch the
+        write keys or their record counter - a peer's KeyUpdate without a
+        request must not change anything for our sending side.
+        """
         if self.client:
             new_sr_app_secret, server_state = self._calcTLS1_3KeyUpdate(
                 cipherSuite, sr_app_secret)
@@ -1363,13 +1503,21 @@ class RecordLayer(object):
 
     def calcTLS1_3KeyUpdate_reciever(self, cipherSuite, cl_app_secret,
                                      sr_app_secret):
+        """
+        Derive and install the new *write* keys after sending our KeyUpdate.
+
+        Returns the updated pair of traffic secrets. The new write state
+        starts with sequence number zero and a zeroed record counter, so the
+        automatic rotation quota applies to it independently from the
+        previous generation.
+        """
         if self.client:
             new_cl_app_secret, client_state = self._calcTLS1_3KeyUpdate(
                 cipherSuite, cl_app_secret)
-            self._writeState = client_state
+            self._install_tls13_write_key_update(client_state)
             return new_cl_app_secret, sr_app_secret
         else:
             new_sr_app_secret, server_state = self._calcTLS1_3KeyUpdate(
                 cipherSuite, sr_app_secret)
-            self._writeState = server_state
+            self._install_tls13_write_key_update(server_state)
             return cl_app_secret, new_sr_app_secret
